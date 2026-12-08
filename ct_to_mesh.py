@@ -1,4 +1,4 @@
-"""Segment a craniofacial CT and export skull and facial-surface STL models."""
+"""Segment a craniofacial CT and export the skin and external bone surface."""
 
 import argparse
 import os
@@ -14,11 +14,15 @@ from scipy import ndimage
 from totalsegmentator.config import set_config_key, setup_nnunet, setup_totalseg
 from totalsegmentator.registry import get_task_classes
 
+from craniofacial_surface import remove_skull_fragments, select_skull_surface
+
 
 PROJECT_DIR = Path(__file__).resolve().parent
-DEFAULT_CT = PROJECT_DIR.parent / "CT" / "三类CT"
+DEFAULT_CT = PROJECT_DIR.parent / "CT_test" / "三类CT"
+DEFAULT_OUTPUT = PROJECT_DIR.parent / "mesh"
 TASK = "craniofacial_structures"
 BONE_CLASSES = ("skull", "mandible", "teeth_upper", "teeth_lower")
+INITIAL_SMOOTHING = {"n_iter": 16, "pass_band": 0.1, "normalize_coordinates": True}
 
 
 def validate_input(path: Path) -> None:
@@ -93,17 +97,24 @@ def surface_from_mask(mask: np.ndarray, affine: np.ndarray, *, fill_cavities=Fal
     return surface.clean()
 
 
-def clip_face(surface: pv.PolyData, chin_z: float) -> pv.PolyData:
-    # LPS: smaller Y is anterior and larger Z is superior. Keep the front and trim below the chin.
+def face_crop_planes(surface: pv.PolyData, chin_z: float) -> tuple[float, float]:
+    # LPS: smaller Y is anterior and larger Z is superior.
     anterior = surface.bounds.y_min
     posterior = surface.bounds.y_max
-    cut_y = anterior + 0.55 * (posterior - anterior)
+    return anterior + 0.55 * (posterior - anterior), chin_z - 5
+
+
+def clip_anterior(surface: pv.PolyData, cut_y: float, cut_z: float) -> pv.PolyData:
     return (
         surface.clip(normal=(0, 1, 0), origin=(0, cut_y, 0), invert=True)
-        .clip(normal=(0, 0, 1), origin=(0, 0, chin_z - 5), invert=False)
+        .clip(normal=(0, 0, 1), origin=(0, 0, cut_z), invert=False)
         .triangulate()
         .clean()
     )
+
+
+def clip_face(surface: pv.PolyData, chin_z: float) -> pv.PolyData:
+    return clip_anterior(surface, *face_crop_planes(surface, chin_z))
 
 
 def smooth_face(surface: pv.PolyData) -> pv.PolyData:
@@ -113,17 +124,63 @@ def smooth_face(surface: pv.PolyData) -> pv.PolyData:
     ).compute_normals()
 
 
+def build_meshes(labels: np.ndarray, lps_affine: np.ndarray, *, full_head=False):
+    class_ids = {name: index for index, name in get_task_classes(TASK).items()}
+    counts = np.bincount(labels.ravel(order="K"), minlength=max(class_ids.values()) + 1)
+    for name in (*BONE_CLASSES, "head"):
+        print(f"  {name}: {counts[class_ids[name]]:,} 个体素", flush=True)
+    missing = [name for name in ("skull", "head") if not counts[class_ids[name]]]
+    if missing:
+        raise ValueError(f"模型没有识别到必要的结构：{', '.join(missing)}。请检查扫描范围。")
+    absent = [name for name in BONE_CLASSES if not counts[class_ids[name]]]
+    if absent:
+        print(f"提示：模型没有识别到 {', '.join(absent)}，头骨网格会保留其余已识别结构。")
+
+    print("正在重建并平滑原始头骨网格。", flush=True)
+    bone_mask = np.isin(labels, [class_ids[name] for name in BONE_CLASSES])
+    raw_skull = surface_from_mask(bone_mask, lps_affine).smooth_taubin(**INITIAL_SMOOTHING).compute_normals()
+    del bone_mask
+
+    print("正在重建面部外轮廓和完整头皮参考。", flush=True)
+    head = surface_from_mask(labels > 0, lps_affine, fill_cavities=True).extract_largest()
+    head = head.smooth_taubin(**INITIAL_SMOOTHING)
+    skin = smooth_face(head)
+    if full_head:
+        face = skin
+    else:
+        jaw = np.argwhere(labels == class_ids["mandible"])
+        chin_z = float((jaw @ lps_affine[2, :3]).min() + lps_affine[2, 3]) if len(jaw) else head.bounds.z_min
+        cut_y, cut_z = face_crop_planes(head, chin_z)
+        face = smooth_face(clip_anterior(head, cut_y, cut_z))
+        # Match the final skin boundary after floating-point smoothing.
+        cut_y, cut_z = face.bounds.y_max, face.bounds.z_min
+        print(f"  共用裁剪面为 Y = {cut_y:.4f} mm、Z = {cut_z:.4f} mm。", flush=True)
+    del head
+
+    print("正在筛选头骨外层并恢复眼眶、鼻部和牙列。", flush=True)
+    skull_surface = select_skull_surface(raw_skull, skin, labels, class_ids, lps_affine)
+    if not full_head:
+        skull_surface = clip_anterior(skull_surface, cut_y, cut_z)
+    if not skull_surface.n_cells:
+        raise ValueError("裁剪后骨面为空，请检查扫描范围。")
+    skull_surface = remove_skull_fragments(skull_surface)
+    return face, skull_surface, raw_skull
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="将单个头面部 CT 转成头骨和面部外轮廓 STL。")
+    parser = argparse.ArgumentParser(description="将单个头面部 CT 转成前脸皮肤和去内壁的头骨 STL。")
     parser.add_argument("ct", nargs="?", type=Path, default=DEFAULT_CT, help="DICOM 文件夹或 NIfTI 文件")
-    parser.add_argument("--output-dir", type=Path, default=PROJECT_DIR / "mesh", help="STL 输出目录")
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT, help="STL 输出目录")
     parser.add_argument("--device", choices=("gpu", "cpu"), default="gpu", help="推理设备")
-    parser.add_argument("--full-head", action="store_true", help="保留完整头部外表面，包括后脑和颈部扫描范围")
+    parser.add_argument("--full-head", action="store_true", help="保留完整头皮和去内壁的整头骨面")
+    parser.add_argument("--save-raw-skull", action="store_true", help="额外保存含原始骨壁的 skull.stl")
     args = parser.parse_args()
 
     ct_path = args.ct.resolve()
     output_dir = args.output_dir.resolve()
-    outputs = (output_dir / "skull.stl", output_dir / "face.stl")
+    outputs = [output_dir / "face.stl", output_dir / "skull_surface.stl"]
+    if args.save_raw_skull:
+        outputs.append(output_dir / "skull.stl")
     try:
         if any(path.exists() for path in outputs):
             raise FileExistsError("目标 STL 已存在。请用 --output-dir 指定另一个目录。")
@@ -131,39 +188,14 @@ def main() -> None:
         print(f"正在分割头面部 CT：{ct_path}", flush=True)
         result = segment_ct(ct_path, args.device)
         labels = np.asarray(result.dataobj)
-        class_ids = {name: index for index, name in get_task_classes(TASK).items()}
-        counts = np.bincount(labels.ravel(order="K"), minlength=max(class_ids.values()) + 1)
-        required = (*BONE_CLASSES, "head")
-        for name in required:
-            print(f"  {name}: {counts[class_ids[name]]:,} 个体素", flush=True)
-        missing = [name for name in ("skull", "head") if not counts[class_ids[name]]]
-        if missing:
-            raise ValueError(f"模型没有识别到必要的结构：{', '.join(missing)}。请检查扫描范围。")
-        absent = [name for name in BONE_CLASSES if not counts[class_ids[name]]]
-        if absent:
-            print(f"提示：模型没有识别到 {', '.join(absent)}，头骨网格会保留其余已识别结构。")
-
         # NIfTI uses RAS. Slicer interprets STL coordinates without a space tag as LPS.
         lps_affine = np.diag([-1, -1, 1, 1]) @ result.affine
-        smooth = {"n_iter": 16, "pass_band": 0.1, "normalize_coordinates": True}
-        print("正在重建并平滑头骨网格。", flush=True)
-        skull = surface_from_mask(np.isin(labels, [class_ids[name] for name in BONE_CLASSES]), lps_affine)
-        skull = skull.smooth_taubin(**smooth).compute_normals()
-
-        print("正在重建并平滑面部外轮廓。", flush=True)
-        face = surface_from_mask(labels > 0, lps_affine, fill_cavities=True).extract_largest()
-        face = face.smooth_taubin(**smooth)
-        if not args.full_head:
-            jaw = np.argwhere(labels == class_ids["mandible"])
-            # If the jaw is outside the scan, retain the visible lower boundary.
-            chin_z = float((jaw @ lps_affine[2, :3]).min() + lps_affine[2, 3]) if len(jaw) else face.bounds.z_min
-            face = clip_face(face, chin_z)
-        face = smooth_face(face)
+        meshes = build_meshes(labels, lps_affine, full_head=args.full_head)[:len(outputs)]
 
         output_dir.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=".mesh-", dir=output_dir) as temporary_dir:
             staged = []
-            for mesh, path in zip((skull, face), outputs, strict=True):
+            for mesh, path in zip(meshes, outputs, strict=True):
                 if not mesh.n_cells or not mesh.is_all_triangles or not np.isfinite(mesh.points).all():
                     raise ValueError(f"生成的网格为空或包含无效几何：{path.name}")
                 staged_path = Path(temporary_dir) / path.name
@@ -181,7 +213,7 @@ def main() -> None:
                 for path in published:
                     path.unlink()
                 raise
-        for mesh, path in zip((skull, face), outputs, strict=True):
+        for mesh, path in zip(meshes, outputs, strict=True):
             print(f"已保存 {path}（{mesh.n_cells:,} 个三角面）", flush=True)
     except (OSError, ValueError) as error:
         parser.exit(1, f"处理失败：{error}\n")
