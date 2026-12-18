@@ -1,1 +1,260 @@
-# CTswitch
+# CTswitch · 从颅面 CT 到三维人脸预测
+
+CTswitch 是一个 SRTP 研究项目。项目从同一次 CT 中提取颅骨和人脸表面，将两者对齐到统一坐标系，再学习怎样根据颅骨几何预测人脸模板上每个顶点的位移。
+
+**当前进度**为单病例过拟合实验。可以单独运行 CT 重建，也可以用已准备好的配对数据检查网络、比较损失函数。单病例拟合误差只能反映模型对该样本的拟合程度，无法说明对新病例的预测精度。
+
+## 项目目录与文件说明
+
+按任务查阅：[环境准备](#环境准备) · [CT 重建](#从-ct-重建网格) · [训练数据准备](#准备训练数据) · [SPARE 构建与标签生成](#在-windows-上构建-spare) · [单病例实验](#运行单病例实验)
+
+### 源码与文档
+
+以下路径以项目根目录为起点。脚本根据自身位置查找数据和依赖，请保留 `code/`、`code/model/` 和 `third_party/` 的相对位置。
+
+```text
+CTswitch/
+├── README.md                       # 项目说明、环境搭建和实验步骤
+├── requirements.txt                # Python 依赖版本及 SPARE 编译环境说明
+├── .gitignore                      # 限定纳入版本管理的源码与文档
+├── code/
+│   ├── ct_switch.py                # 从 DICOM 或 NIfTI 重建人脸和颅骨表面
+│   ├── simplify_skull.py           # 简化颅骨，保留主体约 20% 的三角面，提供网格检查函数
+│   ├── simplify_face.py            # 简化人脸，保留主体约 10% 的三角面，修复局部异常
+│   ├── allocate.py                 # 从颅骨估计刚性变换，同步对齐骨和脸并保存矩阵
+│   ├── build_template.py           # 构建并校验固定拓扑的人脸模板，导出 PLY、NPZ 和 STL
+│   ├── run_spare.py                # 调用 SPARE 拟合模板，导出位移标签并检查网格质量
+│   └── model/
+│       ├── config.py               # 集中设置数据路径、模板版本、坐标尺度和模型参数
+│       ├── preprocess.py           # 预计算模板螺旋序列、颅骨扩散算子和骨面近邻映射
+│       ├── dataset.py              # 逐例读取缓存，按需加载监督标签和真实人脸
+│       ├── encoder.py              # 用 DiffusionNet 从颅骨顶点坐标和法向提取特征
+│       ├── mapping.py              # 将全局骨特征和近邻骨特征融合到每个模板顶点
+│       ├── decoder.py              # 用 SpiralNet++ 预测每个模板顶点的三维位移
+│       ├── network.py              # 组装完整网络，提供前向计算和反向梯度检查
+│       ├── loss.py                 # 计算位移、面法向、边长和拉普拉斯坐标损失
+│       └── train.py                # 运行单病例过拟合实验，导出关键轮次和最佳预测网格
+└── third_party/
+    ├── diffusion-net/
+    │   ├── LICENSE                 # DiffusionNet 的 MIT 许可证和版权声明
+    │   └── src/
+    │       └── diffusion_net/
+    │           ├── __init__.py     # 导出几何计算、网络层和工具函数
+    │           ├── geometry.py     # 计算网格质量矩阵、拉普拉斯算子、谱基和梯度
+    │           ├── layers.py       # 实现可学习的扩散层、梯度特征和 DiffusionNet
+    │           └── utils.py        # 提供张量、NumPy 数组和稀疏矩阵的转换工具
+    └── spare_windows/
+        ├── CMakeLists.txt          # 配置 Windows 编译，链接 OpenMesh 并复制运行时 DLL
+        ├── README.md               # 记录 Windows 构建环境、依赖包校验值和示例结果
+        └── test_demo.py            # 运行官方 test1，核对网格拓扑和拟合误差
+```
+
+### 仅保存在本地的目录
+
+下列目录由使用者准备或在运行时生成，默认不随源码分发。只做 CT 重建时，无需准备训练标签或模型缓存。
+
+| 目录 | 内容 |
+| --- | --- |
+| `CTdata/`、`CT_test/` | 原始 CT 和测试资料。重建时也可以直接指定其他输入路径 |
+| `mesh_try/`、`meshdata/` | 单次重建输出和按病例整理的原始骨脸网格 |
+| `skull_reduce/`、`face_reduce/`、`meshdata_simplify/` | 两个简化脚本各自的输出，以及整理后供配准使用的成对网格 |
+| `meshdata_aligned_v2/`、`meshdata_aligned/`、`registration_info_v2/` | 刚性配准的默认输出、归档网格和变换矩阵 |
+| `face_aligned/`、`template/`、`face_spared/` | 已对齐的高精度人脸、公共模板和 SPARE 拟合标签 |
+| `model_data/`、`experiments/` | 模板与颅骨预处理缓存、各次实验导出的预测网格 |
+| `code/.venv/`、`code/.totalsegmentator/` | Python 虚拟环境、分割模型权重及配置 |
+| `build/`、`bin/spare/` | 依赖源码、编译中间文件、官方样例结果，以及 SPARE 可执行文件和 DLL |
+| `memory/` | 项目研究笔记和阶段交接记录 |
+
+## 环境准备
+
+以下命令在项目根目录的 Windows PowerShell 中运行。本地开发环境为 Windows x64、Python 3.12.9、PyTorch 2.11.0（CUDA 12.8）。请先安装 Git，供 pip 获取固定版本的 PyVista 和 TotalSegmentator。
+
+在新检出的项目中创建虚拟环境。已有 `code\.venv` 时跳过第一行。
+
+```powershell
+py -3.12 -m venv .\code\.venv
+$python = ".\code\.venv\Scripts\python.exe"
+& $python -m pip install --upgrade pip
+```
+
+如需与开发环境相同的 CUDA 构建，先执行以下命令。其他环境可以跳过这一步。训练脚本自动选择 CUDA 或 CPU，CT 重建默认使用 GPU。
+
+```powershell
+& $python -m pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+```
+
+安装项目依赖并检查版本兼容性。
+
+```powershell
+& $python -m pip install -r .\requirements.txt
+& $python -m pip check
+```
+
+- [requirements.txt](requirements.txt) 记录直接依赖和关键运行时版本。项目直接从 [third_party/diffusion-net/src](third_party/diffusion-net/src) 加载 DiffusionNet，保留其 [许可证](third_party/diffusion-net/LICENSE)。
+- 生成拟合标签还需要[在 Windows 上构建 SPARE](#在-windows-上构建-spare)。pip 只安装 Python 依赖，C++ 程序和动态库需单独编译。
+
+安装后可先查看两个入口的帮助，无需病例数据。
+
+```powershell
+& $python -B .\code\ct_switch.py --help
+& $python -B .\code\model\train.py --help
+```
+
+## 在 Windows 上构建 SPARE
+
+[SPARE](https://github.com/yaoyx689/spare/tree/15eed7dd13d06239056504c9896f0d09165bba7f) 用于离线生成训练标签。每次拟合都从同一张公共人脸模板出发，让它贴合一张已对齐的高精度人脸，同时保留模板的顶点编号和三角面。拟合后的模板与原模板之间的逐顶点坐标差就是训练使用的位移。项目中的 **3.0** 指人脸模板版本，SPARE 源码版本由下表的 Git 提交确定。
+
+[run_spare.py](code/run_spare.py) 通过子进程调用 `bin/spare/spare.exe`，负责输入检查、结果导出和质量检查。**仅做 CT 重建或使用已有标签训练可以跳过本节。** 已有完整构建的用户可直接进行第 4 步。若已有拟合结果，请保留生成结果时的可执行文件，`--check` 会核对它的 SHA-256，重新编译可能改变哈希。
+
+### 1. 准备编译环境
+
+本项目验证过的配置为 Windows x64 Release。在 Visual Studio Installer 中选择 VS 2017 的「使用 C++ 的桌面开发」，确认安装了下列工具。
+
+| 组件 | 本项目使用的版本和用途 |
+| --- | --- |
+| Visual Studio Community 2017 15.9 | MSVC 19.16（v141），x64 工具链，C++14 |
+| Windows 10 SDK | 10.0.19041.0 |
+| 用于 Windows 的 C++ CMake 工具 | VS 自带的 CMake 3.12，生成器为 `Visual Studio 15 2017 Win64` |
+| OpenMP | MSVC 自带的 OpenMP 2.0，用于 CPU 并行计算 |
+
+本构建使用 Eigen 求解器，无需 MKL 或 CUDA。Python 端的 NumPy、SciPy 和 VTK 已列入 [requirements.txt](requirements.txt)。上游点云法向估计工具用到的 Python 包 `openmesh`、`pymeshlab` 在此三角网格流程中无需安装。
+
+### 2. 准备源码和第三方库
+
+以下路径均相对于项目根目录。下载并解压后，按最后一列核对目录层级，尤其注意压缩包可能多带一层目录。原始依赖包和编译产物由 `.gitignore` 排除。
+
+| 下载来源 | 放置目录 | 应能找到的文件（相对放置目录） |
+| --- | --- | --- |
+| [SPARE 固定提交 15eed7d](https://github.com/yaoyx689/spare/archive/15eed7dd13d06239056504c9896f0d09165bba7f.zip) | `third_party/spare/` | `src/main.cpp`、`include/nanoflann.hpp`、`data/test1/source.obj` |
+| [Eigen 3.4.0](https://gitlab.com/libeigen/eigen/-/releases/3.4.0) | `third_party/eigen-3.4.0/` | `Eigen/Core` |
+| [OpenMesh 8.1 源码](https://www.graphics.rwth-aachen.de/software/openmesh/download/) | `build/OpenMesh-8.1/` | `CMakeLists.txt`、`src/OpenMesh/` |
+
+Eigen 和随 SPARE 提供的 NanoFlann 直接使用头文件。OpenMesh 需要先编译为动态库并安装到 `third_party/OpenMesh/`。上游 [SPARE 使用说明](https://github.com/yaoyx689/spare/blob/15eed7dd13d06239056504c9896f0d09165bba7f/README.md) 将代码用途限定为研究。
+
+### 3. 编译 OpenMesh 和 SPARE
+
+在项目根目录打开 PowerShell，按顺序执行下面的命令。第一段用 `vswhere` 定位 VS 2017 自带的 CMake，第二段安装 OpenMesh，第三段使用项目的 [Windows 构建配置](third_party/spare_windows/CMakeLists.txt) 编译 SPARE。该配置在 `build/spare/compat/` 生成适配 MSVC 的 OpenMP 循环副本，保留上游源码原样。
+
+```powershell
+$root = (Get-Location).Path
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$vs = & $vswhere -latest -products '*' -version '[15.0,16.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if (-not $vs) { throw 'Visual Studio 2017 with C++ tools not found' }
+$cm = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+if (-not (Test-Path -LiteralPath $cm)) { throw 'Install C++ CMake tools for Windows' }
+& $cm --version
+$generator = 'Visual Studio 15 2017 Win64'
+New-Item -ItemType Directory -Force -Path .\build\openmesh, .\build\spare | Out-Null
+```
+
+```powershell
+Push-Location .\build\openmesh
+try {
+    & $cm -G $generator -T host=x64 -DBUILD_APPS=OFF -DOPENMESH_BUILD_SHARED=ON "-DCMAKE_INSTALL_PREFIX=$root\third_party\OpenMesh" ..\OpenMesh-8.1
+    if ($LASTEXITCODE) { throw 'OpenMesh configure failed' }
+    & $cm --build . --config Release --target INSTALL -- /m:1
+    if ($LASTEXITCODE) { throw 'OpenMesh install failed' }
+} finally { Pop-Location }
+```
+
+```powershell
+Push-Location .\build\spare
+try {
+    & $cm -G $generator -T host=x64 ..\..\third_party\spare_windows
+    if ($LASTEXITCODE) { throw 'SPARE configure failed' }
+    & $cm --build . --config Release --target spare -- /m:1
+    if ($LASTEXITCODE) { throw 'SPARE build failed' }
+} finally { Pop-Location }
+
+Get-ChildItem .\bin\spare
+```
+
+编译完成后，`bin/spare/` 中应同时有 `spare.exe`、`OpenMeshCore.dll` 和 `OpenMeshTools.dll`。如果 CMake 找不到 OpenMesh，请先确认安装步骤已生成 `third_party/OpenMesh/share/OpenMesh/cmake/OpenMeshConfig.cmake`。若程序启动时提示缺少 DLL，请检查两个 DLL 是否与程序同目录，且均为 x64 Release 构建。
+
+### 4. 用官方 test1 验证构建
+
+回到项目根目录，使用已安装 NumPy 的 Python 运行 [test_demo.py](third_party/spare_windows/test_demo.py)。此步骤仅使用上游样例，无需患者数据。
+
+```powershell
+$python = ".\code\.venv\Scripts\python.exe"
+& $python -B -I .\third_party\spare_windows\test_demo.py
+```
+
+每次运行都会在 `build/demo/test1_*/` 新建目录，保存日志、参数、拟合网格和 `verification.json`。本机复建后得到 11,292 个顶点和 22,516 个三角面，`identical_face_indices` 为 `true`，对应顶点的 RMSE 从 0.248463 降至 0.012066，单位沿用样例。请以脚本的完整校验结果判断是否通过，SPARE 在某些输入错误下也会返回退出码 0。
+
+> `test_demo.py --check-only` 只读取最早保存在 `build/demo/` 根目录的结果。首次构建请使用上面的命令，它会自动检查本次生成的结果。
+
+### 5. 生成和校验训练标签
+
+完成下方的[数据准备](#准备训练数据)后，确认 `template/template.ply` 和 `template/template.npz` 属于同一版本，目标文件为 `face_aligned/patient_001/face.stl`。目标应已处于参考坐标系，保持 LPS 毫米尺度。以下命令按需选用。
+
+```powershell
+# 拟合一例。已有结果时只校验，不覆盖
+& $python -B .\code\run_spare.py 001 --threads 16
+
+# 只读检查已有结果，或者检查所有三位编号病例是否齐全
+& $python -B .\code\run_spare.py --check
+& $python -B .\code\run_spare.py --all --check
+
+# 批量补齐缺失的编号病例。测试病例需要单独指定
+& $python -B .\code\run_spare.py --all
+& $python -B .\code\run_spare.py test
+```
+
+脚本默认使用 16 个 OpenMP 线程，每例从同一模板开始。传给 SPARE 的参数依次为采样半径 `10`、平滑权重 `0.01`、旋转权重 `0.0001`、粗阶段和细阶段 ARAP 权重 `500`、`200`、共同归一化开关 `1`。
+
+以 `face_spared/patient_001/` 为例，`face.npz` 保存训练标签，`face.ply` 保留顶点和面索引，`face.stl` 供查看。`qc/metrics.json` 记录输入输出哈希、拟合前后距离和网格质量。程序校验会检查面索引以及「模板顶点 + 位移 ≈ 拟合顶点」。眼角、鼻翼、口角等位置的解剖对应仍需单独复核。
+
+## 从 CT 重建网格
+
+[ct_switch.py](code/ct_switch.py) 接受只含一个 CT 序列的 DICOM 目录，或一个 `.nii` / `.nii.gz` 文件。将示例路径换成本地输入路径。首次运行 TotalSegmentator 的 `craniofacial_structures` 任务可能需要下载权重，配置和权重保存在 `code/.totalsegmentator/`。
+
+```powershell
+& $python -B .\code\ct_switch.py ".\CTdata\example.nii.gz" --output-dir .\mesh_try\patient_001 --device cpu
+```
+
+输出为人脸 `face.stl` 和颅骨外表面 `skull_surface.stl`，坐标使用 LPS，单位为毫米。已有同名文件时脚本会停止。只需要从 CT 导出 STL 时，运行到这一步即可。
+
+## 准备训练数据
+
+下表用 `patient_001` 示意文件如何在各阶段之间传递。**各脚本的默认目录并不完全衔接**，请按病例编号核对文件，保留原始输入。骨和脸必须来自同一次扫描，并使用同一个刚性变换。
+
+| 阶段 | 脚本与输入 | 输出和衔接方式 |
+| --- | --- | --- |
+| 网格简化 | 将重建结果复制到 `meshdata/patient_001/`，颅骨副本改名为 `skull.stl`，人脸保留 `face.stl` | [simplify_skull.py](code/simplify_skull.py) 输出 `skull_reduce/patient_001.stl`，[simplify_face.py](code/simplify_face.py) 输出 `face_reduce/patient_001.stl` |
+| 刚性配准 | [allocate.py](code/allocate.py) 从 `meshdata_simplify/patient_001/` 读取 `skull.stl`、`face.stl`，用颅骨估计相对参考病例的变换 | 默认写入 `meshdata_aligned_v2/` 和 `registration_info_v2/`。下游从 `meshdata_aligned/` 读取已归档的网格 |
+| 高精度人脸对齐 | 将该病例在 `registration_info_v2/transforms.npz` 中的变换应用于原始高精度人脸 | 需单独准备 `face_aligned/patient_001/face.stl`，不能用简化脸替代 |
+| 模板与标签 | [build_template.py](code/build_template.py) 构建固定模板，[run_spare.py](code/run_spare.py) 将模板拟合到对齐后的高精度人脸 | `template/` 保存公共模板，`face_spared/patient_001/face.npz` 保存同拓扑的拟合顶点、位移和质检信息 |
+| 预处理 | [preprocess.py](code/model/preprocess.py) 校验模板、标签和颅骨，计算网格算子与近邻映射 | `model_data/template/` 保存公共拓扑，`model_data/skull/patient_001/` 保存逐例缓存 |
+
+配准前要将两份简化结果复制到 `meshdata_simplify/patient_001/`，分别命名为 `skull.stl` 和 `face.stl`。配准后，参考病例的颅骨仍从 `meshdata_simplify/` 读取，其他病例的颅骨从 `meshdata_aligned/` 读取。已对齐的网格无需再应用变换。
+
+**更换数据集时请注意**，当前代码固定以 `patient_019` 为参考，使用 `patient_055` 的网格构建模板。模板生成依赖原始顶点编号，后续还会校验模板哈希。新数据集需要重新确定参考空间、构建匹配的模板并同步 [模型配置](code/model/config.py)，仅修改病例目录名无法通过校验。
+
+## 运行单病例实验
+
+模型用 [DiffusionNet 编码器](code/model/encoder.py) 从颅骨坐标和法向提取逐顶点特征。[骨面映射](code/model/mapping.py) 将面积加权的全局特征与每个模板点附近 16 个颅骨顶点的局部特征融合。[SpiralNet++ 解码器](code/model/decoder.py) 预测三维位移，将位移加到模板顶点上得到预测人脸，三角面连接关系保持不变。
+
+以已备齐模板、配准结果和 SPARE 标签的 `001` 为例。以下三条命令依次生成或复用缓存、检查前向与反向传播、进行单病例拟合。
+
+```powershell
+& $python -B .\code\model\preprocess.py 001
+& $python -B .\code\model\network.py 001
+& $python -B .\code\model\train.py --overfit 001 --epochs 500
+```
+
+已有缓存时，可用 `preprocess.py 001 --check` 只读校验。[train.py](code/model/train.py) 默认学习率为 `0.001`，支持三种互斥的[损失方案](code/model/loss.py)。
+
+| 参数 | 监督项 |
+| --- | --- |
+| `--huber-only` | 顶点位移 Huber 损失 |
+| `--geometry` | 位移、面法向和边长 |
+| `--laplacian`（默认） | 位移、面法向、边长和拉普拉斯坐标 |
+
+训练脚本将关键轮次及最佳结果的 STL 保存在 `experiments/` 下，当前不保存模型权重。重复实验时用 `--output` 指定新的输出目录，避免与已有结果冲突。
+
+## 数据与版本管理
+
+[.gitignore](.gitignore) 默认只放行根目录的三个项目文件、指定目录的 Python 源码、DiffusionNet 许可证和 SPARE 的 Windows 构建文件。原始 CT、患者网格、模板、配准矩阵、标签、缓存、预测结果、虚拟环境、构建产物及 `memory/` 研究笔记都留在本地。
+
+新增源码目录或已脱敏文档时，请同步调整忽略规则。提交前用 `git diff --cached --name-only` 检查暂存清单，并复核源码及文档中是否包含个人信息或密钥。忽略规则不会移除已经被 Git 跟踪的文件。

@@ -1,0 +1,33 @@
+# Windows x64, CPython 3.12. See README.md for GPU builds and SPARE.
+# Direct dependencies and selected runtime pins, not a full environment lock.
+
+# SPARE (offline label generation) | Native Windows build, separate from pip
+# See README.md -> 在 Windows 上构建 SPARE
+# Source: https://github.com/yaoyx689/spare/tree/15eed7dd13d06239056504c9896f0d09165bba7f
+# Toolchain: VS 2017 15.9, MSVC 19.16 (v141), C++14, Windows SDK 10.0.19041.0,
+#            CMake 3.12, OpenMP 2.0, x64 Release.
+# Libraries: Eigen 3.4.0 headers, OpenMesh 8.1 C++ shared libraries,
+#            NanoFlann headers bundled with SPARE. No MKL or CUDA required.
+# Build with third_party/spare_windows/CMakeLists.txt. Keep spare.exe,
+# OpenMeshCore.dll and OpenMeshTools.dll together in bin/spare/.
+# code/run_spare.py uses NumPy, SciPy and VTK below. The Python openmesh
+# package cannot replace the OpenMesh C++ libraries.
+
+# Numerical computing and mesh processing
+numpy==2.5.5
+scipy==1.18.1
+vtk==9.7.2
+pyvista @ git+https://github.com/pyvista/pyvista.git@182162d250fc0ee8751bfbc8b3b694e263d21fbb
+
+# CT segmentation (ct_switch.py uses the nnU-Net predictor API)
+pydicom==3.0.2
+nnunetv2==2.8.1
+TotalSegmentator @ git+https://github.com/wasserth/TotalSegmentator.git@88060518cc3d556fbcf1894d05f1d1e65de52277
+
+# PyTorch and the vendored DiffusionNet implementation
+torch==2.11.0
+torchvision==0.26.0
+potpourri3d==1.4.0
+robust-laplacian==1.1.0
+scikit-learn==1.9.1
+threadpoolctl==3.8.0

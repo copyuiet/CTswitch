@@ -1,0 +1,34 @@
+# 本项目包含 CT 和可识别的面部几何数据。默认忽略所有文件和目录，
+# 只放行下列源码和文档。新增源码目录或文档时请先检查内容，再扩展此列表。
+# 此规则也覆盖无扩展名的 DICOM、新建的实验目录和任意格式的派生数据。
+*
+!/.gitignore
+!/README.md
+!/requirements.txt
+
+# 项目脚本与网络代码。其他目录（包括 .venv、.totalsegmentator、
+# Pyvista、TotalSegmentator 和 __pycache__）保持忽略。
+!/code/
+!/code/*.py
+!/code/model/
+!/code/model/*.py
+
+# 仅保留实际引用的 DiffusionNet 源码和许可证。
+!/third_party/
+!/third_party/diffusion-net/
+!/third_party/diffusion-net/LICENSE
+!/third_party/diffusion-net/src/
+!/third_party/diffusion-net/src/diffusion_net/
+!/third_party/diffusion-net/src/diffusion_net/*.py
+
+# SPARE 的 Windows 构建说明、配置和测试脚本。
+!/third_party/spare_windows/
+!/third_party/spare_windows/CMakeLists.txt
+!/third_party/spare_windows/README.md
+!/third_party/spare_windows/test_demo.py
+
+# 即使位于源码目录，也排除常见的本地私有配置。
+local_settings.py
+secrets.py
+credentials.py
+*_local.py
