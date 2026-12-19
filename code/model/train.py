@@ -31,6 +31,7 @@ if __package__:
     from .loss import GeometryLoss, LaplacianLoss, displacement_huber
     from .network import Skull2FaceNet
     from .preprocess import case_name, load_template
+    from .training_progress import TrainingProgress
 else:
     import config as cfg
     import evaluate as ev
@@ -38,6 +39,7 @@ else:
     from loss import GeometryLoss, LaplacianLoss, displacement_huber
     from network import Skull2FaceNet
     from preprocess import case_name, load_template
+    from training_progress import TrainingProgress
 
 from build_template import stl_bytes
 
@@ -200,7 +202,7 @@ def loss_terms(net, item, edges, mode):
     return vertices, loss, {"loss": loss.item(), **{key: x.item() for key, x in terms.items()}}
 
 
-def train_epoch(net, loader, optimizer, options):
+def train_epoch(net, loader, optimizer, options, progress=None):
     net.train()
     rows, norms = [], []
     iterator = iter(loader)
@@ -209,12 +211,16 @@ def train_epoch(net, loader, optimizer, options):
         optimizer.zero_grad(set_to_none=True)
         for _ in range(size):
             item = next(iterator)
+            if progress is not None:
+                progress.train_case(item["case_id"])
             vertices, loss, terms = loss_terms(net, item, edges, options["mode"])
             (loss / size).backward()
             target = item["labels"]["fitted_vertices"].to(net.faces.device)
             terms["mpve_mm"] = torch.linalg.vector_norm(
                 (vertices.detach() - target) * cfg.SCALE_MM, dim=1).mean().item()
             rows.append(terms)
+            if progress is not None:
+                progress.train_done(terms)
             del vertices, loss
         norm = torch.nn.utils.clip_grad_norm_(net.parameters(), options["clip"], error_if_nonfinite=True)
         norms.append(norm.item())
@@ -236,12 +242,14 @@ def training_mean(cases):
 
 
 @torch.no_grad()
-def validate(net, dataset, evaluator, mode, *, export=None, epoch=0, previews=False):
+def validate(net, dataset, evaluator, mode, *, export=None, epoch=0, previews=False, progress=None):
     net.eval()
     edges = dataset.template["edges"].to(net.faces.device)
     rows, predictions = [], {}
     for idx, item in enumerate(dataset):
         case = item["case_id"]
+        if progress is not None:
+            progress.val_case(case)
         vertices, _, terms = loss_terms(net, item, edges, mode)
         predictions[case] = ev.to_mm(vertices)
         fitted = ev.to_mm(item["labels"]["fitted_vertices"])
@@ -256,6 +264,8 @@ def validate(net, dataset, evaluator, mode, *, export=None, epoch=0, previews=Fa
                     raise FileExistsError(f"已有不同内容的预测文件 {path}")
             else:
                 export_stl(path, vertices, evaluator.faces, case, epoch, mode)
+        if progress is not None:
+            progress.val_done(row["common_assd_mm"])
     return rows, predictions
 
 
@@ -482,6 +492,7 @@ def run_multi(args):
         baseline["train_mean_mpve_mm"] = train_mpve
         ev.write_json(folder / "baselines.json", baseline)
     ev.write_json(folder / "config.json", {k: v for k, v in meta.items() if k != "mean_face_mm"})
+    progress = TrainingProgress(limit, len(training), len(validation), history, enabled=not args.no_progress)
     writer = SummaryWriter(str(folder / "tensorboard"), purge_step=len(history)+1) if args.tensorboard else None
     try:
         for epoch in range(len(history)+1, limit+1):
@@ -489,9 +500,11 @@ def run_multi(args):
                 break
             start = perf_counter()
             lr = optimizer.param_groups[0]["lr"]
-            train = train_epoch(net, loader, optimizer, options)
             preview = folder / "preview" / f"epoch_{epoch:03d}" if epoch == 1 or epoch % cfg.SAVE_EVERY == 0 else None
-            rows, _ = validate(net, validation, evaluator, options["mode"], export=preview, previews=True, epoch=epoch)
+            with progress.epoch(epoch, lr):
+                train = train_epoch(net, loader, optimizer, options, progress=progress)
+                rows, _ = validate(net, validation, evaluator, options["mode"], export=preview,
+                                   previews=True, epoch=epoch, progress=progress)
             val = ev.average(rows)
             score = val[SELECT["assd"]]
             improved = update_selection(state, val, epoch)
@@ -523,9 +536,8 @@ def run_multi(args):
             if writer:
                 for key, value in record.items():
                     writer.add_scalar(key, value, epoch)
-            print(f"{epoch}/{limit}  lr={lr:g}  训练={train['loss']:.6f}  验证={val['loss']:.6f}  "
-                  f"共同区 ASSD={score:.4f} mm  最佳轮次={state['best']['assd']['epoch']}  "
-                  f"未改善={state['stale']}  {record['seconds']:.1f}s", flush=True)
+            progress.report(record, train, val, state, options["patience"], improved,
+                            optimizer.param_groups[0]["lr"])
     finally:
         if writer:
             writer.close()
@@ -535,10 +547,12 @@ def run_multi(args):
     net.load_state_dict(best["model"])
     final = folder / f"validation_best_{best['epoch']:03d}"
     final.mkdir(exist_ok=True)
+    print("正在导出最佳模型的验证集预测并复核指标…", flush=True)
     rows, predictions = validate(net, validation, evaluator, options["mode"], export=final, epoch=best["epoch"])
     ev.write_csv(final / "metrics.csv", rows)
     ev.write_csv(folder / "history.csv", history)
     plot_history(folder, history)
+    print("正在计算验证集交叉配对矩阵…", flush=True)
     summary = dict(**decision, started_at=meta["started_at"],
                    best={k: dict(epoch=v["epoch"], value=v["value"])
                                     for k, v in state["best"].items()},
@@ -571,6 +585,7 @@ def main():
     parser.add_argument("--patience", type=int, help="早停耐心轮数，默认 40")
     parser.add_argument("--scheduler", choices=["plateau", "cosine"])
     parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--no-progress", action="store_true", help="关闭多病例动态进度条，保留每轮指标")
     parser.add_argument("--tensorboard", action="store_true", help="可选，需要安装 tensorboard")
     args = parser.parse_args()
     if args.workers < 0 or (args.epochs is not None and args.epochs < 1):

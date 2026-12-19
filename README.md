@@ -35,6 +35,7 @@ CTswitch/
 │       ├── loss.py                 # 计算位移、面法向、边长和拉普拉斯坐标损失
 │       ├── split.json              # 固定训练、验证、测试编号
 │       ├── evaluate.py             # 表面距离、顶点误差、网格检查及配对诊断
+│       ├── training_progress.py    # 终端三级进度、耗时估算、逐轮摘要和独立预览
 │       ├── train.py                # 多病例训练、验证、恢复和单例过拟合
 │       └── test.py                 # 使用验证集选出的主模型评估内部留出病例
 └── third_party/
@@ -258,6 +259,14 @@ $python = ".\code\.venv\Scripts\python.exe"
 单例模式默认在 `train_model/model年月日/` 的单例子目录中保存关键轮次及最佳结果的 STL，不保存模型权重。`patient_test` 留作独立测试。
 
 ## 多病例训练与验证
+
+**只预览进度条**。在项目根目录执行以下命令，使用模拟数据，不导入模型、不读取病例、不写训练文件。
+
+```powershell
+.\code\.venv\Scripts\python.exe -B code/model/training_progress.py
+```
+
+多病例训练默认在交互终端原地显示总轮数进度、当前轮的训练和验证进度。第一轮完成后，按最近最多 10 轮的平均耗时估算跑至设定上限的剩余时间。续训沿用已有轮次计时，排除停机时间。估算不预判早停，不含初始基线计算及最后的导出、配对分析。每轮摘要显示加权总损失、加权前各分项、表面和顶点误差、覆盖率、学习率、梯度裁剪、最佳轮次和早停计数。传入 `--no-progress` 或重定向输出时，只保留常规日志和每轮摘要。
 
 以下命令在项目根目录执行。使用服务器时可将已准备好的 `template/`、`model_data/`、`face_spared/`、`face_aligned/` 放在同一数据根目录，给训练和测试进程设置环境变量 `SRTP_DATA_ROOT`。预处理脚本仍沿用项目本地目录。固定的 [split.json](code/model/split.json) 含 70 例训练、12 例验证和 10 例内部留出测试。019、055 均在训练组。测试组由 029、036、039、043、047、057、081、089、091 和 `patient_test` 组成。后者可用 `preprocess.py patient_test` 单独准备缓存。`test.py` 的 summary.json 分别记录 9 例编号患者统计、`patient_test` 指标和 10 例总体统计。编号去重不能代替受试者身份核对。
 
