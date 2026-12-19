@@ -2,7 +2,7 @@
 
 CTswitch 是一个 SRTP 研究项目。项目从同一次 CT 中提取颅骨和人脸表面，将两者对齐到统一坐标系，再学习怎样根据颅骨几何预测人脸模板上每个顶点的位移。
 
-**当前进度**为单病例过拟合实验。可以单独运行 CT 重建，也可以用已准备好的配对数据检查网络、比较损失函数。单病例拟合误差只能反映模型对该样本的拟合程度，无法说明对新病例的预测精度。
+项目支持单病例过拟合、[多病例训练与验证](#多病例训练与验证)和独立运行的内部留出测试。单病例拟合误差只反映模型对该样本的拟合程度。
 
 ## 项目目录与文件说明
 
@@ -33,7 +33,10 @@ CTswitch/
 │       ├── decoder.py              # 用 SpiralNet++ 预测每个模板顶点的三维位移
 │       ├── network.py              # 组装完整网络，提供前向计算和反向梯度检查
 │       ├── loss.py                 # 计算位移、面法向、边长和拉普拉斯坐标损失
-│       └── train.py                # 运行单病例过拟合实验，导出关键轮次和最佳预测网格
+│       ├── split.json              # 固定训练、验证、测试编号
+│       ├── evaluate.py             # 表面距离、顶点误差、网格检查及配对诊断
+│       ├── train.py                # 多病例训练、验证、恢复和单例过拟合
+│       └── test.py                 # 使用验证集选出的主模型评估内部留出病例
 └── third_party/
     ├── diffusion-net/
     │   ├── LICENSE                 # DiffusionNet 的 MIT 许可证和版权声明
@@ -60,7 +63,8 @@ CTswitch/
 | `skull_reduce/`、`face_reduce/`、`meshdata_simplify/` | 两个简化脚本各自的输出，以及整理后供配准使用的成对网格 |
 | `meshdata_aligned_v2/`、`meshdata_aligned/`、`registration_info_v2/` | 刚性配准的默认输出、归档网格和变换矩阵 |
 | `face_aligned/`、`template/`、`face_spared/` | 已对齐的高精度人脸、公共模板和 SPARE 拟合标签 |
-| `model_data/`、`experiments/` | 模板与颅骨预处理缓存、各次实验导出的预测网格 |
+| `model_data/`、`train_model/` | 模板与颅骨预处理缓存、按训练开始日期分组的模型、日志和预测网格 |
+| `experiments/` | 旧实验的对照结果和权重，新训练和独立测试均不依赖该目录 |
 | `code/.venv/`、`code/.totalsegmentator/` | Python 虚拟环境、分割模型权重及配置 |
 | `build/`、`bin/spare/` | 依赖源码、编译中间文件、官方样例结果，以及 SPARE 可执行文件和 DLL |
 | `memory/` | 项目研究笔记和阶段交接记录 |
@@ -251,10 +255,33 @@ $python = ".\code\.venv\Scripts\python.exe"
 | `--geometry` | 位移、面法向和边长 |
 | `--laplacian`（默认） | 位移、面法向、边长和拉普拉斯坐标 |
 
-训练脚本将关键轮次及最佳结果的 STL 保存在 `experiments/` 下，当前不保存模型权重。重复实验时用 `--output` 指定新的输出目录，避免与已有结果冲突。
+单例模式默认在 `train_model/model年月日/` 的单例子目录中保存关键轮次及最佳结果的 STL，不保存模型权重。`patient_test` 留作独立测试。
+
+## 多病例训练与验证
+
+以下命令在项目根目录执行。使用服务器时可将已准备好的 `template/`、`model_data/`、`face_spared/`、`face_aligned/` 放在同一数据根目录，给训练和测试进程设置环境变量 `SRTP_DATA_ROOT`。预处理脚本仍沿用项目本地目录。固定的 [split.json](code/model/split.json) 含 70 例训练、12 例验证和 10 例内部留出测试。019、055 均在训练组。测试组由 029、036、039、043、047、057、081、089、091 和 `patient_test` 组成。后者可用 `preprocess.py patient_test` 单独准备缓存。`test.py` 的 summary.json 分别记录 9 例编号患者统计、`patient_test` 指标和 10 例总体统计。编号去重不能代替受试者身份核对。
+
+```powershell
+# 只读预检。缺缓存时列出需要预处理的编号并以非零状态退出
+& $python -B code/model/train.py --check
+& $python -B code/model/test.py --check
+
+# 以下命令会实际训练或执行测试，按需单独使用
+& $python -B code/model/train.py
+& $python -B code/model/train.py --resume
+& $python -B code/model/test.py
+```
+
+默认输出到项目根目录下的 `train_model/modelYYYYMMDD/`，本机为 `D:\SRTP\train_model\`。日期取首次启动训练的本地日期，配置字段 `started_at` 记录带时区的开始时间。跨日或断点续训继续使用原目录。同日新训练自动添加 `_02`、`_03` 等后缀。用 `--output 路径` 创建单独实验，后续用 `--resume 路径` 或 `test.py --run 路径` 指向该目录。无路径续训选择最近写入 last.pt 的默认实验，无路径测试选择最近完成的默认实验。多次运行测试会产生分开的输出。测试只读取预先确定的 best_assd.pt，不参与选模。命令行支持 `--device cuda:0`、`--workers`、`--seed`、`--dropout`、`--accumulation`、`--lr`、`--weight-decay`、`--scheduler` 等参数。可选安装 tensorboard 后传入 `--tensorboard`。
+
+正式训练默认使用四项损失、AdamW、初始学习率 0.0005、权重衰减 0.0001、编码器 Dropout 0.3 和映射层 Dropout 0.1。每轮随机分成 16 组 4 例和 2 组 3 例，每组先平均梯度，再裁剪至范数 10。每轮用验证集共同区域 ASSD 调度学习率并选模，各病例等权。严格最低值更新 best_assd.pt、best_central.pt 和 best_vertex.pt。后两项分别对应中央面部 ASSD 和 SPARE 平均逐顶点误差。每轮更新 last.pt，每 50 轮保留完整检查点。history.csv、validation/、curves.png 和 summary.json 分别记录逐轮统计、分病例指标、曲线与结束判断。第 1 轮和每 50 轮导出 3 份预览，完成时导出主模型全部验证预测及交叉配对矩阵。
+
+默认最多 500 轮。按 0.001 mm 的绝对改善阈值，学习率调度耐心值 10、冷却 2 轮、每次减半，最低 0.000001。连续 40 轮未明显改善时早停。达到上限时，若最近 10 轮均值比前 10 轮降低超过 0.001 mm 且最近 10 轮内曾刷新有效最佳值，则报告仍在改善。程序不会自动加轮。默认调度下可用 `--resume 路径 --epochs 更大总轮数` 显式延长未早停的实验。若选中轮次的训练 MPVE 和验证 ASSD 都未优于训练平均脸，摘要会提示检查优化与骨面特征。训练 MPVE 是训练过程中各病例在线统计，含 Dropout 的影响。
+
+验证和测试对预测网格及 `face_aligned` 各按面积采样 50,000 点，种子 55001。使用 019 参考空间的 LPS 毫米坐标，不再配准。按采样点位置筛选，在对侧完整三角表面查询最近距离，两个方向均值等权。主窗口暂定为 |x| ≤ 65、y < −180、−842 ≤ z ≤ −690，中央窗口沿用 SPARE 的 |x| ≤ 56、y < −190、−842 ≤ z ≤ −701。它们是固定空间窗口，未经过解剖标注。保留全脸 ASSD 和窗口覆盖率。P95、1/2/5 mm 覆盖率按主窗口统计。边长异常比例按预测与对应 SPARE 边长比超出 [0.5, 2] 统计。
 
 ## 数据与版本管理
 
-[.gitignore](.gitignore) 默认只放行根目录的三个项目文件、指定目录的 Python 源码、DiffusionNet 许可证和 SPARE 的 Windows 构建文件。原始 CT、患者网格、模板、配准矩阵、标签、缓存、预测结果、虚拟环境、构建产物及 `memory/` 研究笔记都留在本地。
+[.gitignore](.gitignore) 默认只放行根目录的三个项目文件、指定目录的 Python 源码、仅含编号的 `code/model/split.json`、DiffusionNet 许可证和 SPARE 的 Windows 构建文件。原始 CT、患者网格、模板、配准矩阵、标签、缓存、预测结果、虚拟环境、构建产物及 `memory/` 研究笔记都留在本地。
 
 新增源码目录或已脱敏文档时，请同步调整忽略规则。提交前用 `git diff --cached --name-only` 检查暂存清单，并复核源码及文档中是否包含个人信息或密钥。忽略规则不会移除已经被 Git 跟踪的文件。

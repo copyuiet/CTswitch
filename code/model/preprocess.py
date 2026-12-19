@@ -49,9 +49,11 @@ def model_xyz(mm):
 
 
 def case_name(value):
+    if value in ("test", cfg.TEST_CASE):
+        return cfg.TEST_CASE
     match = re.fullmatch(r"(?:patient_)?([0-9]{3})", value)
     if not match:
-        raise argparse.ArgumentTypeError("请输入三位编号，例如 001 或 patient_001")
+        raise argparse.ArgumentTypeError("请输入三位编号（如 001 或 patient_001）或 patient_test")
     return "patient_" + match[1]
 
 
@@ -266,7 +268,7 @@ def cache(path, metadata, build, validate, args):
 
 def main():
     parser = argparse.ArgumentParser(description="按指定病例生成模型几何缓存")
-    parser.add_argument("cases", type=case_name, nargs="+", metavar="001")
+    parser.add_argument("cases", type=case_name, nargs="+", metavar="CASE", help="三位编号或 patient_test")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="只校验输入及现有缓存")
     mode.add_argument("--rebuild", action="store_true", help="重算公共模板和指定病例的缓存")

@@ -31,3 +31,5 @@ potpourri3d==1.4.0
 robust-laplacian==1.1.0
 scikit-learn==1.9.1
 threadpoolctl==3.8.0
+matplotlib==3.11.2
+# Optional for train.py --tensorboard: tensorboard

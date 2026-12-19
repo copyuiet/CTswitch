@@ -12,6 +12,7 @@
 !/code/*.py
 !/code/model/
 !/code/model/*.py
+!/code/model/split.json
 
 # 仅保留实际引用的 DiffusionNet 源码和许可证。
 !/third_party/
