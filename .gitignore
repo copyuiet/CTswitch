@@ -5,6 +5,7 @@
 !/.gitignore
 !/README.md
 !/requirements.txt
+!/face.cmd
 
 # 项目脚本与网络代码。其他目录（包括 .venv、.totalsegmentator、
 # Pyvista、TotalSegmentator 和 __pycache__）保持忽略。

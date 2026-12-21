@@ -2,7 +2,7 @@
 
 CTswitch 是一个 SRTP 研究项目。项目从同一次 CT 中提取颅骨和人脸表面，将两者对齐到统一坐标系，再学习怎样根据颅骨几何预测人脸模板上每个顶点的位移。
 
-**当前进度**为单病例过拟合实验。可以单独运行 CT 重建，也可以用已准备好的配对数据检查网络、比较损失函数。单病例拟合误差只能反映模型对该样本的拟合程度，无法说明对新病例的预测精度。
+支持[多病例训练和头骨预测](#多病例训练和头骨预测)，也可以运行原有的单病例拟合实验。训练使用 SPARE 位移标签，预测时只需要已配准的头骨、公共模板和模型权重。评估新病例时请将其从训练名单中排除。
 
 ## 项目目录与文件说明
 
@@ -17,7 +17,11 @@ CTswitch/
 ├── README.md                       # 项目说明、环境搭建和实验步骤
 ├── requirements.txt                # Python 依赖版本及 SPARE 编译环境说明
 ├── .gitignore                      # 限定纳入版本管理的源码与文档
+├── face.cmd                        # Windows 命令行入口
 ├── code/
+│   ├── pipeline.py                 # 分发配准、标签、骨面预处理、训练和预测命令
+│   ├── prepare_case.py             # 用同一矩阵配准简化头骨和高精度人脸
+│   ├── face_model.py               # 多病例训练、权重读写、推理与逐例评估
 │   ├── ct_switch.py                # 从 DICOM 或 NIfTI 重建人脸和颅骨表面
 │   ├── simplify_skull.py           # 简化颅骨，保留主体约 20% 的三角面，提供网格检查函数
 │   ├── simplify_face.py            # 简化人脸，保留主体约 10% 的三角面，修复局部异常
@@ -231,6 +235,35 @@ $python = ".\code\.venv\Scripts\python.exe"
 
 **更换数据集时请注意**，当前代码固定以 `patient_019` 为参考，使用 `patient_055` 的网格构建模板。模板生成依赖原始顶点编号，后续还会校验模板哈希。新数据集需要重新确定参考空间、构建匹配的模板并同步 [模型配置](code/model/config.py)，仅修改病例目录名无法通过校验。
 
+## 多病例训练和头骨预测
+
+在项目根目录运行。Windows 可将下方的 `& $python -B .\code\pipeline.py` 换成 `.\face.cmd`。入口优先使用项目的 `code/.venv`。用 `train --help` 或 `predict --help` 查看参数。
+
+### 配准和生成标签
+
+准备好参考骨 `meshdata_simplify/patient_019/skull.stl`、正式模板 `template/template.npz` 和 `template/template.ply`，并按前文构建 SPARE。已有配准结果时直接执行第二条命令。新病例可用 `prepare` 代替上表的手动归档和高精度人脸对齐步骤。两个输入目录都按 `patient_XXX` 分组，分别存放 `skull.stl` 和 `face.stl`。
+
+```powershell
+& $python -B .\code\pipeline.py prepare 001 002 --skull-root .\meshdata_simplify --face-root .\meshdata
+& $python -B .\code\pipeline.py labels 001 002 --threads 6
+```
+
+`prepare` 复用配准算法，把已对齐头骨和矩阵写入 `meshdata_aligned/patient_XXX/`，高精度人脸写入 `face_aligned/patient_XXX/`。配准须复核或输出已存在时停止。预处理优先读取病例目录的 `to_019.txt`，也兼容原有 `registration_info_v2/transforms.npz`。参考病例 019 本身已在目标空间，如需对其评估，直接将高精度脸放到 `face_aligned/patient_019/face.stl` 再运行 `labels 019`。
+
+`labels` 生成或校验 `face_spared/patient_XXX/face.npz` 和训练缓存。标签 `displacement` 为拟合脸减公共模板，形状为 27262 × 3，采用 LPS 毫米坐标。请结合 `qc/metrics.json` 复核拟合质量。
+
+### 训练和导出
+
+```powershell
+& $python -B .\code\pipeline.py train 001 002 --epochs 30 --out runs/example
+& $python -B .\code\pipeline.py skull 019
+& $python -B .\code\pipeline.py predict 019 --weights runs/example/best.pt --out runs/example/predictions
+```
+
+训练和预测默认自动选择 CUDA 或 CPU，可指定 `--device cpu`。多病例入口默认使用 32 通道、2 个扩散块和 0.002 初始学习率。使用 `--width 128 --blocks 4 --lr 0.001` 可选原网络规模。每轮遍历指定训练病例，使用位移、法向、边长及拉普拉斯联合损失。`history.csv` 的第 0 轮记录随机初始化结果，`best.pt` 保存更新后训练集平均损失最低的权重、网络参数和模板标识。此选择依据是训练损失，泛化能力需要在留出病例上单独评估。
+
+对其他已配准头骨，提供上文的骨面文件与矩阵后运行 `skull` 和 `predict` 即可。每次训练或预测需给 `--out` 指定新目录。输出按病例保存 `prediction.stl` 和 `prediction.npz`，后者保留模板点序、顶点、面索引和毫米位移。已有对应标签和目标人脸时，给预测命令加 `--evaluate` 生成 `metrics.json`，其中记录模板和预测脸相对 SPARE 对应顶点的平均距离，以及预测误差的第 95 百分位。
+
 ## 运行单病例实验
 
 模型用 [DiffusionNet 编码器](code/model/encoder.py) 从颅骨坐标和法向提取逐顶点特征。[骨面映射](code/model/mapping.py) 将面积加权的全局特征与每个模板点附近 16 个颅骨顶点的局部特征融合。[SpiralNet++ 解码器](code/model/decoder.py) 预测三维位移，将位移加到模板顶点上得到预测人脸，三角面连接关系保持不变。
@@ -255,6 +288,6 @@ $python = ".\code\.venv\Scripts\python.exe"
 
 ## 数据与版本管理
 
-[.gitignore](.gitignore) 默认只放行根目录的三个项目文件、指定目录的 Python 源码、DiffusionNet 许可证和 SPARE 的 Windows 构建文件。原始 CT、患者网格、模板、配准矩阵、标签、缓存、预测结果、虚拟环境、构建产物及 `memory/` 研究笔记都留在本地。
+[.gitignore](.gitignore) 默认只放行根目录的项目文件和启动器、指定目录的 Python 源码、DiffusionNet 许可证和 SPARE 的 Windows 构建文件。原始 CT、患者网格、模板、配准矩阵、标签、缓存、预测结果、虚拟环境、构建产物及 `memory/` 研究笔记都留在本地。
 
 新增源码目录或已脱敏文档时，请同步调整忽略规则。提交前用 `git diff --cached --name-only` 检查暂存清单，并复核源码及文档中是否包含个人信息或密钥。忽略规则不会移除已经被 Git 跟踪的文件。

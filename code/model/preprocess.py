@@ -128,8 +128,12 @@ def bone_mesh(case):
         folder = cfg.SIMPLIFIED
     else:
         folder = cfg.ALIGNED
-        with np.load(cfg.TRANSFORMS, allow_pickle=False) as z:
-            a = z[case]
+        local_transform = folder / case / 'to_019.txt'
+        if local_transform.is_file():
+            a = np.loadtxt(local_transform)
+        else:
+            with np.load(cfg.TRANSFORMS, allow_pickle=False) as z:
+                a = z[case]
         require(a.shape == (4, 4) and np.isfinite(a).all()
                 and np.allclose(a[3], [0, 0, 0, 1])
                 and np.allclose(a[:3, :3].T @ a[:3, :3], np.eye(3), atol=1e-5)
@@ -267,6 +271,7 @@ def cache(path, metadata, build, validate, args):
 def main():
     parser = argparse.ArgumentParser(description="按指定病例生成模型几何缓存")
     parser.add_argument("cases", type=case_name, nargs="+", metavar="001")
+    parser.add_argument("--skull-only", action="store_true", help="只准备骨面和公共模板，供无标签预测使用")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="只校验输入及现有缓存")
     mode.add_argument("--rebuild", action="store_true", help="重算公共模板和指定病例的缓存")
@@ -287,9 +292,10 @@ def main():
           dict(**template_meta, length=cfg.SPIRAL_LENGTH, dilation=cfg.SPIRAL_DILATION),
           lambda: template_topology(faces, len(t)), lambda data: validate_topology(data, len(t), faces), args)
     for case in dict.fromkeys(args.cases):
-        check_label(case, t, faces)
+        if not args.skull_only:
+            check_label(case, t, faces)
         s, f, info = bone_mesh(case)
-        print(f"{case} 标签通过，头骨 {len(s)} 点，{len(f)} 面", flush=True)
+        print(f"{case} 头骨 {len(s)} 点，{len(f)} 面", flush=True)
         folder = cfg.CACHE / "skull" / case
         cache(folder / "operators.npz",
               dict(**base, **info, k_eig=cfg.K_EIG, diffusion_commit=cfg.DIFFUSION_COMMIT),

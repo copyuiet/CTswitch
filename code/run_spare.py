@@ -94,7 +94,8 @@ def inputs(case):
 def register(folder, target, source, goal, threads):
     """仅调用一次非刚性拟合。目标已经变换至 019 空间。"""
     log = folder / "run.log"
-    cmd = [EXE, PLY, target, folder / "fit", *PARAMS]
+    # OpenMesh 在 Windows 上用窄字符路径，工作目录以上可能包含中文。
+    cmd = [EXE, os.path.relpath(PLY, folder), os.path.relpath(target, folder), "fit", *PARAMS]
     with log.open("xb") as stream:
         start = perf_counter()
         proc = subprocess.run(cmd, cwd=folder, stdout=stream, stderr=subprocess.STDOUT,
